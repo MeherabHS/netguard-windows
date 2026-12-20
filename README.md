@@ -140,6 +140,19 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 Run `scripts\install.ps1 -NoGate` for the firewall part only.
 
+**Updating** an existing install (keeps your allowed/blocked lists): run elevated
+`powershell -ExecutionPolicy Bypass -File scripts\update.ps1`. It runs the tests, builds, copies the
+files, signs them, restarts the Gatekeeper, turns launch checks on and adds the tray app to startup.
+Run it once after a fresh install too, to get the tray app and signing.
+
+**Tray app** (`NetGuardApp.exe`): shows the protection state, notifies you when a new program is
+blocked, and lists blocked and allowed programs with Allow / Revoke buttons. Every change still asks
+for administrator approval. Closing the window keeps it in the tray; Exit is in the tray menu.
+
+**Signing** (`scripts\sign.ps1`, run by `update.ps1`): signs the installed files with a certificate
+made on and trusted by this PC only. Its private key sits in the machine store, so only an
+administrator can sign with it.
+
 > **Antivirus may flag `gatekeeper.exe` or `ngstub.exe`.** Pausing processes and IFEO hooks are
 > things malware does too. The source is all in `src/`, and you build it yourself.
 
@@ -161,6 +174,15 @@ netguard refreshmap        re-read drive letters after adding or removing a driv
 From WSL: `powershell.exe -File 'C:\ProgramData\NetGuard\netguard.ps1' blocked`
 
 ## Testing
+
+Unit tests (no admin, change nothing on the system; `update.ps1` runs them first):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\test-gate-rules.ps1   # Gatekeeper warning rules
+powershell -ExecutionPolicy Bypass -File tests\test-watcher.ps1      # watcher: blocked list, auto-allow
+```
+
+End-to-end test of the installed Gatekeeper:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\test-gate.ps1
@@ -211,9 +233,13 @@ config/allowlist.txt    programs allowed from day one
 scripts/install.ps1     install (elevated)       scripts/uninstall.ps1   remove everything
 scripts/build.ps1       compile the C# parts     scripts/netguard.ps1    the `netguard` command
 scripts/watcher.ps1     2-minute SYSTEM task
+scripts/update.ps1      update an install (elevated)   scripts/sign.ps1   local code signing
 src/gatekeeper.cs       decision engine + warning window
 src/ngstub.cs           launch stub (IFEO debugger)
+src/netguard-app.cs     tray app: status, notifications, allow/revoke
 tests/test-gate.ps1     end-to-end test
+tests/test-gate-rules.* unit tests for the warning rules
+tests/test-watcher.ps1  unit tests for the watcher
 docs/INCIDENT.md        the infection that started this project
 ```
 

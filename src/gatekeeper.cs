@@ -45,8 +45,10 @@ static class Gate
     static readonly HashSet<string> StopAt = Set("explorer.exe", "services.exe", "wininit.exe", "winlogon.exe", "userinit.exe");
 
     static readonly Regex ExfilHost = new Regex(@"discord(app)?\.com/api/webhooks|api\.telegram\.org|pastebin\.com|transfer\.sh|file\.io|ngrok|anonfiles|gofile\.io|webhook\.site|requestbin|pipedream|temp\.sh|bashupload|0x0\.st|paste\.ee|hastebin|catbox\.moe|filebin", RegexOptions.IgnoreCase);
-    static readonly Regex RawIp = new Regex(@"https?://\d{1,3}(\.\d{1,3}){3}", RegexOptions.IgnoreCase);
-    static readonly Regex Upload = new Regex(@"(^|\s)(-T|--upload-file|-F|--form|--data-binary|-d\s*@|--data(-raw|-urlencode)?\s*@)|Start-BitsTransfer|/upload\b|UploadFile|UploadData", RegexOptions.IgnoreCase);
+    // Loopback (127.x, 0.0.0.0) is this PC itself - dev servers, test browsers - not a remote host.
+    static readonly Regex RawIp = new Regex(@"https?://(?!127\.|0\.0\.0\.0)\d{1,3}(\.\d{1,3}){3}", RegexOptions.IgnoreCase);
+    // curl's upload flags -T and -F are upper case; -f (curl --fail, eslint -f json) is not an upload.
+    static readonly Regex Upload = new Regex(@"(^|\s)((?-i:-T|-F)|--upload-file|--form|--data-binary|-d\s*@|--data(-raw|-urlencode)?\s*@)|Start-BitsTransfer|/upload\b|UploadFile|UploadData", RegexOptions.IgnoreCase);
     static readonly Regex Sensitive = new Regex(@"Login Data|\\Cookies|Local State|Web Data|\\\.ssh\\|id_rsa|id_ed25519|wallet\.dat|Exodus|tdata|ssfn|\.env\b|\\Steam\\config|credentials\.json|\.kdbx", RegexOptions.IgnoreCase);
     static readonly Regex Base64Blob = new Regex(@"[A-Za-z0-9+/]{200,}={0,2}");
     static readonly Regex Encoded = new Regex(@"\s-(e|ec|enc|encodedcommand)\s|FromBase64String", RegexOptions.IgnoreCase);
@@ -127,7 +129,7 @@ static class Gate
     }
 
     // ---------------- process info ----------------
-    class PInfo { public int Pid, Ppid; public string Name = "", Path = "", Cmd = ""; public DateTime Created; public string Sig = ""; }
+    internal class PInfo { public int Pid, Ppid; public string Name = "", Path = "", Cmd = ""; public DateTime Created; public string Sig = ""; }
 
     static PInfo Query(int pid)
     {
@@ -225,7 +227,7 @@ static class Gate
     }
 
     // ---------------- evaluation ----------------
-    class Verdict
+    internal class Verdict
     {
         public PInfo Target; public List<PInfo> Chain = new List<PInfo>();
         public List<string> Strong = new List<string>(), Medium = new List<string>();
@@ -292,31 +294,63 @@ static class Gate
             }
             else if (p.Path.Length > 0) p.Sig = InProtectedFolder(p.Path) ? "protected folder" : "your trust list";
 
-            string c = p.Cmd;
-            if (c.Length == 0) continue;
-            if (ExfilHost.IsMatch(c)) v.Strong.Add("It sends to " + ExfilHost.Match(c).Value + ", a webhook / paste / file-drop service that stolen data is commonly sent to.");
-            if (Upload.IsMatch(c) && Sensitive.IsMatch(c)) v.Strong.Add("It uploads a sensitive file (" + Sensitive.Match(c).Value + ") - passwords, browser logins, keys or secrets.");
-            else
-            {
-                if (Upload.IsMatch(c)) v.Medium.Add("It uploads data (" + Upload.Match(c).Value.Trim() + ").");
-                if (Sensitive.IsMatch(c)) v.Medium.Add("Its command mentions a sensitive file (" + Sensitive.Match(c).Value + ").");
-            }
-            bool isPs = p.Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase) || p.Name.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase);
-            if ((isPs && Encoded.IsMatch(c)) || c.IndexOf("FromBase64String", StringComparison.OrdinalIgnoreCase) >= 0) v.Strong.Add("It runs a hidden, encoded (base64) command so you can't read what it does.");
-            else if (Base64Blob.IsMatch(c)) v.Medium.Add("Its command contains a long encoded blob.");
-            if (RawIp.IsMatch(c)) v.Medium.Add("It connects to a bare IP address (" + RawIp.Match(c).Value + ") instead of a named website.");
-            if (Hidden.IsMatch(c)) v.Medium.Add("It asks to run with its window hidden.");
-            if (browser && isTarget && DebugPort.IsMatch(c))
-            {
-                PInfo par = v.Chain.Count > 0 ? v.Chain[0] : null;
-                if (par == null || !DevParents.Contains(par.Name))
-                    v.Strong.Add("The browser is being opened in remote-control mode (" + DebugPort.Match(c).Value + "). Cookie stealers use this to copy your logged-in sessions.");
-            }
+            CheckCommand(v, p, browser, isTarget, isTarget && v.Chain.Count > 0 ? v.Chain[0] : null, trusted);
         }
         // De-duplicate.
         v.Strong = v.Strong.Where(s => s.Length > 0).Distinct().ToList();
         v.Medium = v.Medium.Distinct().ToList();
         return v;
+    }
+
+    // Command-line checks for one process in the chain. Pure apart from the signature lookup of
+    // the parent, so tests\test-gate-rules.cs can exercise it directly.
+    internal static void CheckCommand(Verdict v, PInfo p, bool browser, bool isTarget, PInfo parent, Func<string, bool> trusted)
+    {
+        string c = p.Cmd;
+        if (c.Length == 0) return;
+        if (ExfilHost.IsMatch(c)) v.Strong.Add("It sends to " + ExfilHost.Match(c).Value + ", a webhook / paste / file-drop service that stolen data is commonly sent to.");
+        if (Upload.IsMatch(c) && Sensitive.IsMatch(c)) v.Strong.Add("It uploads a sensitive file (" + Sensitive.Match(c).Value + ") - passwords, browser logins, keys or secrets.");
+        else
+        {
+            if (Upload.IsMatch(c)) v.Medium.Add("It uploads data (" + Upload.Match(c).Value.Trim() + ").");
+            if (Sensitive.IsMatch(c)) v.Medium.Add("Its command mentions a sensitive file (" + Sensitive.Match(c).Value + ").");
+        }
+        bool isPs = p.Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase) || p.Name.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase);
+        if ((isPs && Encoded.IsMatch(c)) || c.IndexOf("FromBase64String", StringComparison.OrdinalIgnoreCase) >= 0) v.Strong.Add("It runs a hidden, encoded (base64) command so you can't read what it does.");
+        else if (Base64Blob.IsMatch(c)) v.Medium.Add("Its command contains a long encoded blob.");
+        if (RawIp.IsMatch(c)) v.Medium.Add("It connects to a bare IP address (" + RawIp.Match(c).Value + ") instead of a named website.");
+        if (Hidden.IsMatch(c)) v.Medium.Add("It asks to run with its window hidden.");
+        if (browser && isTarget && DebugPort.IsMatch(c))
+        {
+            string flag = DebugPort.Match(c).Value;
+            if (UsesRealProfile(c))
+            {
+                // Remote control of your real profile is what cookie stealers need. Only a known dev
+                // tool that is itself trustworthy (signed / protected folder / trust list) is exempt;
+                // the name alone is not enough, since malware can call itself node.exe.
+                bool devParent = parent != null && DevParents.Contains(parent.Name) &&
+                    (InProtectedFolder(parent.Path) || trusted(parent.Path) || Signer(parent.Path).Length > 0);
+                if (!devParent)
+                    v.Strong.Add("The browser is being opened in remote-control mode (" + flag + ") with your real profile. Cookie stealers use this to copy your logged-in sessions.");
+            }
+            else
+                // Test/automation tools (Playwright, Puppeteer, impeccable, ...) use a separate profile
+                // folder with none of your logins. On its own this is not enough to ask you.
+                v.Medium.Add("The browser is being opened in remote-control mode (" + flag + ") with a separate profile, as test and automation tools do.");
+        }
+    }
+
+    static readonly Regex UserDataDir = new Regex(@"--user-data-dir=(""[^""]*""|\S+)", RegexOptions.IgnoreCase);
+    static readonly Regex RealProfileDir = new Regex(@"\\(Microsoft\\Edge|Google\\Chrome|BraveSoftware\\Brave-Browser)\\User Data\\?$|\\Opera Software\\", RegexOptions.IgnoreCase);
+
+    // True when the browser runs on the user's own profile: no --user-data-dir (the default
+    // profile) or one that points at a browser's real "User Data" folder.
+    internal static bool UsesRealProfile(string cmd)
+    {
+        var m = UserDataDir.Match(cmd);
+        if (!m.Success) return true;
+        string dir = m.Groups[1].Value.Trim('"').TrimEnd('\\');
+        return RealProfileDir.IsMatch(dir + "\\") || RealProfileDir.IsMatch(dir);
     }
 
     // ---------------- dialog ----------------
@@ -534,6 +568,7 @@ static class Gate
         using (var mutex = new Mutex(true, @"Global\NetGuardGatekeeper", out fresh))
         {
             if (!fresh) return;
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => Log("crashed: " + e.ExceptionObject);
             if (!File.Exists(TrustPath))
             {
                 string u = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -567,6 +602,9 @@ static class Gate
                 {
                     watcher = new ManagementEventWatcher(new WqlEventQuery(q));
                     watcher.EventArrived += onEvent;
+                    // If WMI restarts, the subscription ends silently and launches would go unchecked.
+                    // Exit instead, so the scheduled task (RestartCount 999) starts a fresh watcher.
+                    watcher.Stopped += (s, e) => { Log("WMI watch stopped (" + e.Status + ") - exiting so the task restarts me"); Environment.Exit(1); };
                     watcher.Start();
                     Log("watching with: " + (q.Contains("WHERE") ? "filtered query" : "unfiltered query"));
                     break;

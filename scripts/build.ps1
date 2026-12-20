@@ -11,4 +11,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 if ($LASTEXITCODE) { throw 'gatekeeper.exe failed to build' }
 & $csc -nologo -target:exe -optimize -r:System.Core.dll "-out:$out\ngstub.exe" (Join-Path $root 'src\ngstub.cs')
 if ($LASTEXITCODE) { throw 'ngstub.exe failed to build' }
+& $csc -nologo -target:winexe -optimize -r:System.Windows.Forms.dll -r:System.Drawing.dll -r:System.Core.dll -r:System.Web.Extensions.dll `
+  "-resource:$(Join-Path $root 'assets\netguard-icon.png'),netguard-icon.png" "-out:$out\NetGuardApp.exe" (Join-Path $root 'src\netguard-app.cs')
+if ($LASTEXITCODE) { throw 'NetGuardApp.exe failed to build' }
 Get-ChildItem $out -Filter *.exe | ForEach-Object { "built {0} ({1:N0} KB)" -f $_.Name, ($_.Length / 1KB) }
